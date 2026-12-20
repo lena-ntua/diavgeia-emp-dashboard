@@ -51,7 +51,10 @@ TYPOI = {
 # από μία αποφάσεις (π.χ. ανάληψη υποχρέωσης Β.1.3, έγκριση δαπάνης Β.2.1, οριστικοποίηση πληρωμής Β.2.2):
 # αν τις μετρούσαμε όλες, το ίδιο ποσό θα μετριόταν πάνω από μία φορά.
 TYPOS_DAPANIS = "Β.2.1"
-SIMEIOSI_POSOU = "Ποσό από τα δεδομένα της Διαύγειας - μπορεί να διαφέρει από το έγγραφο."
+SIMEIOSI_POSOU = (
+    "Ποσό από τα δεδομένα της Διαύγειας - μπορεί να διαφέρει από το έγγραφο: συχνά είναι το καθαρό "
+    "ποσό μετά τις κρατήσεις (φόρος, εισφορές), ενώ το έγγραφο γράφει το μικτό."
+)
 
 
 def xoris_tonous(keimeno):
@@ -67,13 +70,15 @@ def euro(x):
     return f"{x:,.0f} €".replace(",", ".")
 
 
-@st.cache_data
+# cache_resource: τα δεδομένα φορτώνονται ΜΙΑ φορά και μοιράζονται σε όλους τους επισκέπτες.
+# (Το cache_data έφτιαχνε νέο αντίγραφο σε κάθε κλικ κάθε επισκέπτη και γέμιζε τη μνήμη.)
+# Ο υπόλοιπος κώδικας μόνο διαβάζει τον πίνακα, δεν τον αλλάζει.
+@st.cache_resource
 def fortosi():
     df = pd.read_parquet("emp_apofaseis.parquet")
     df["imerominia"] = pd.to_datetime(df["imerominia"])
     df["perigrafi_typou"] = df["typos"].map(TYPOI).fillna(df["typos"])
     df["minas"] = df["imerominia"].dt.to_period("M").dt.to_timestamp()
-    df["link"] = "https://diavgeia.gov.gr/decision/view/" + df["ada"]
     df["thema_anazitisi"] = df["thema"].fillna("").map(xoris_tonous)
 
     # Ο ίδιος ανάδοχος εμφανίζεται με λίγο διαφορετικά ονόματα (π.χ. «Δ.Ο.Υ.» / «Δ.Ο.Υ»).
@@ -92,10 +97,10 @@ def fortosi():
     df["foros_eisfora"] = onoma.str.match(
         r"^(ΔΗΜΟΣΙΑ ΟΙΚΟΝΟΜΙΚΗ ΥΠΗΡΕΣΙΑ|Δ\.?Ο\.?Υ\.?\s|e-?ΕΦΚΑ|Ε\.?Φ\.?Κ\.?Α\.?\b|ΕΝΙΑΙΟΣ ΦΟΡΕΑΣ ΚΟΙΝΩΝΙΚΗΣ)"
     ) | onoma.isin(["ΕΦΚΑ", "e-ΕΦΚΑ", "Ε.Φ.Κ.Α."])
-    return df
+    return df.drop(columns=["afm_anadoxou"])  # ο ΑΦΜ χρειάζεται μόνο για την ένωση των ονομάτων
 
 
-@st.cache_data
+@st.cache_resource
 def keimena():
     """Τα κείμενα των εγκρίσεων δαπάνης (Β.2.1) και των αναθέσεων (Δ.1), για τις περιλήψεις."""
     k = pd.read_parquet("emp_keimena.parquet")
@@ -118,7 +123,7 @@ ODIGIES_LLM = """Είσαι βοηθός που εξηγεί αποφάσεις 
 {keimeno}"""
 
 
-@st.cache_data(show_spinner=False, ttl=60 * 60 * 24 * 7)
+@st.cache_data(show_spinner=False, ttl=60 * 60 * 24 * 7, max_entries=300)
 def perilipsi(ada, thema, keimeno):
     """Στέλνει την απόφαση στο Google Gemini και επιστρέφει περίληψη.
     Κρατά τις απαντήσεις μία εβδομάδα, για να μην ξοδεύεται το δωρεάν όριο."""
@@ -188,13 +193,14 @@ monada = st.sidebar.selectbox("Υπηρεσία του ΕΜΠ", monades)
 lexi = st.sidebar.text_input("Αναζήτηση στο θέμα", placeholder="π.χ. προμήθεια, καθαριότητα")
 
 # Εφαρμογή φίλτρων
-fd = df[(df["imerominia"].dt.date >= apo) & (df["imerominia"].dt.date <= eos)]
+fd = df[(df["imerominia"] >= pd.Timestamp(apo)) & (df["imerominia"] < pd.Timestamp(eos) + pd.Timedelta(days=1))]
 if monada != "Όλες":
     fd = fd[fd["monada"] == monada]
 if lexi:
     fd = fd[fd["thema_anazitisi"].str.contains(xoris_tonous(lexi), regex=False)]
 
 egkriseis = fd[(fd["typos"] == TYPOS_DAPANIS) & fd["poso"].notna()]
+pliromes = fd[(fd["typos"] == "Β.2.2") & fd["poso"].notna()]  # μόνο για σύγκριση, δεν μετρούν στις δαπάνες
 
 # ---------------- Βασικοί αριθμοί ----------------
 k1, k2, k3 = st.columns(3)
@@ -207,6 +213,10 @@ st.info(
     "ℹ️ **Πώς μετράμε τις δαπάνες:** μετράμε μόνο τις αποφάσεις τύπου *Έγκριση δαπάνης (Β.2.1)*. "
     "Η ίδια δαπάνη εμφανίζεται και σε άλλες αποφάσεις, π.χ. ως *Οριστικοποίηση πληρωμής (Β.2.2)* "
     "όταν πληρώνεται· αν τις μετρούσαμε κι αυτές, το ίδιο ποσό θα μετριόταν δύο φορές.  \n"
+    f"📌 **Τι δεν είναι αυτό το ποσό:** για τα ίδια φίλτρα, οι οριστικοποιήσεις πληρωμής (Β.2.2) αθροίζουν "
+    f"{euro(pliromes['poso'].sum())}, ενώ οι εγκρίσεις δαπάνης {euro(egkriseis['poso'].sum())}. "
+    "Άρα το ποσό εδώ είναι το σύνολο των εγκρίσεων δαπάνης που υπάρχουν στα δεδομένα, "
+    "**όχι το σύνολο των δαπανών του ΕΜΠ**.  \n"
     "⚠️ **Κενά στα δεδομένα:** το dataset δεν περιέχει όλους τους μήνες "
     "(π.χ. λείπουν οι πρώτοι μήνες του 2025 και μεγάλο μέρος του 2026). "
     "Μήνες με πολύ χαμηλές τιμές οφείλονται συνήθως σε αυτό και όχι σε πραγματική μείωση."
@@ -272,8 +282,9 @@ st.caption(
 )
 
 pinakas = egkriseis.sort_values("poso", ascending=False)[
-    ["imerominia", "thema", "anadoxos", "poso", "monada", "link"]
-]
+    ["imerominia", "thema", "anadoxos", "poso", "monada", "ada"]
+].rename(columns={"ada": "link"})
+pinakas["link"] = "https://diavgeia.gov.gr/decision/view/" + pinakas["link"]
 st.dataframe(
     pinakas,
     hide_index=True,
@@ -290,9 +301,11 @@ st.dataframe(
 
 st.download_button(
     "⬇️ Λήψη των εγκρίσεων δαπάνης σε CSV",
-    pinakas.to_csv(index=False).encode("utf-8-sig"),
+    # Το αρχείο φτιάχνεται μόνο όταν πατηθεί το κουμπί (όχι σε κάθε κλικ), για λιγότερη μνήμη.
+    lambda: pinakas.to_csv(index=False).encode("utf-8-sig"),
     file_name="egkriseis_dapanis_emp.csv",
     mime="text/csv",
+    on_click="ignore",
 )
 
 # ---------------- Περίληψη με LLM ----------------
@@ -333,7 +346,7 @@ else:
             f"**ΑΔΑ:** {ada} · **Τύπος:** {epilogi['perigrafi_typou']} · "
             f"**Δικαιούχος / ανάδοχος:** {epilogi['anadoxos'] or '—'} · "
             f"**Ποσό:** {euro(epilogi['poso']) if pd.notna(epilogi['poso']) else '—'} · "
-            f"[Η απόφαση στη Διαύγεια]({epilogi['link']})"
+            f"[Η απόφαση στη Διαύγεια](https://diavgeia.gov.gr/decision/view/{ada})"
         )
         st.caption(SIMEIOSI_POSOU)
         if st.button("✨ Φτιάξε περίληψη", type="primary"):
@@ -368,8 +381,16 @@ with st.expander("ℹ️ Σχετικά με την εφαρμογή και τη
 | Ποιότητα περίληψης (1–5) | μέσος όρος 4,95 |
 
 Στις 3 αποφάσεις με διαφορά ποσού, η εφαρμογή έδειχνε **μικρότερο** ποσό από το έγγραφο.
-Η εφαρμογή παίρνει το ποσό από τα δομημένα στοιχεία που δηλώνει ο φορέας στη Διαύγεια,
-τα οποία δεν συμφωνούν πάντα με το κείμενο του εγγράφου.
+Οι διαφορές ταιριάζουν με κρατήσεις: η εφαρμογή δείχνει το **καθαρό** ποσό (μετά από φόρο και
+εισφορές), ενώ το έγγραφο γράφει το **μικτό**.
+
+**Περιορισμοί:**
+- Τα ποσά είναι εγκρίσεις δαπάνης (Β.2.1), όχι το σύνολο των δαπανών του ΕΜΠ: για όλη την περίοδο οι
+  εγκρίσεις αθροίζουν περίπου 65 εκατ. €, ενώ οι οριστικοποιήσεις πληρωμής (Β.2.2) περίπου 280 εκατ. €.
+- Το ποσό είναι συχνά καθαρό (μετά τις κρατήσεις) και μπορεί να διαφέρει από το έγγραφο.
+- Λείπουν μήνες από το dataset (π.χ. Ιανουάριος–Μάρτιος 2025), άρα τα σύνολα 2025–2026 είναι μικρότερα από τα πραγματικά.
+- Η εφαρμογή καλύπτει μόνο το ΕΜΠ.
+- Οι περιλήψεις γράφονται από τεχνητή νοημοσύνη, που διαβάζει τους πρώτους 3.000 χαρακτήρες κάθε απόφασης.
 
 **Κώδικας:** [github.com/lena-ntua/diavgeia-emp-dashboard](https://github.com/lena-ntua/diavgeia-emp-dashboard)
 """
